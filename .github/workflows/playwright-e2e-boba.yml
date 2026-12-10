@@ -1,0 +1,141 @@
+# Benchmark copy of datahub-project/datahub's Playwright E2E job (the Docker lane:
+# docker-unified.yml's playwright_test, which calls resusable-playwright-tests.yml)
+# at 113dcfbe0264b8bd7ae44c7e54825539a6392050. Their CI runs it as 8 shards on
+# depot-ubuntu-24.04-4, 2 workers each, against one quickstart stack per shard.
+#
+# What changes:
+# - runs-on is coldtea-boba, and the 8 shards become one Boba job. The spec-file
+#   split (split_playwright_tests.py) goes: Boba splits the tests itself. Each Boba
+#   machine runs 2 workers against its own copy of the stack, as each shard did.
+# - Images: their shards pull the run's images from Depot (needs their Depot
+#   project). This copy takes the "pull_from_registry" path of their reusable
+#   workflow instead: the same commit's images, which their master build pushed to
+#   Docker Hub as acryldata/*:sha-113dcfb, pulled anonymously by compose.
+# - A step removes the datahub compose project's containers and volumes left by an
+#   earlier run on this machine, so every run starts on empty databases as their
+#   fresh Depot VMs do. On a fresh machine it does nothing.
+# - Reporting steps that need their secrets or their merge job are dropped: Depot
+#   pull, DockerHub login, PostHog failure metrics, Codecov, the per-shard blob and
+#   JUnit uploads, test-summary. Boba posts one merged check and report.
+# No test, assertion or Playwright config is changed.
+name: Playwright E2E Tests (Boba benchmark)
+
+on:
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Boba Turbo (true) or Standard (false)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # docker-unified.yml's setup output "tag" for this master commit.
+  DATAHUB_VERSION: sha-113dcfb
+
+jobs:
+  playwright_test:
+    name: Playwright E2E Tests
+    runs-on: coldtea-boba
+    timeout-minutes: 60
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/yarn
+          key: playwright-${{ runner.os }}-yarn-${{ hashFiles('./e2e-test/ui/playwright/package.json', './e2e-test/ui/playwright/yarn.lock') }}
+          restore-keys: playwright-${{ runner.os }}-yarn-
+
+      - name: Check out the repo
+        uses: acryldata/sane-checkout-action@186e92cc5948a9c3e1cc7a96eaff9f776f3fc8e3 # v7
+
+      - name: Free up disk space
+        uses: ./.github/actions/free-disk-space
+
+      - name: Set up toolchain
+        uses: ./.github/actions/setup-toolchain
+        with:
+          # Gradle only runs on their fork path (images built in the job), not here.
+          gradle: false
+          node: true
+
+      # Benchmark only: start from empty databases, as a fresh VM does.
+      - name: Remove the previous run's DataHub containers and volumes
+        run: |
+          docker ps -aq --filter label=com.docker.compose.project=datahub | xargs -r docker rm -f
+          docker volume ls -q --filter label=com.docker.compose.project=datahub | xargs -r docker volume rm
+
+      - name: Run quickstart
+        env:
+          DATAHUB_TELEMETRY_ENABLED: false
+          SKIP_INSTALL_DEV: "true"
+          ACTIONS_EXTRA_PACKAGES: "acryl-datahub-actions[executor] acryl-datahub-actions"
+          ACTIONS_CONFIG: "https://raw.githubusercontent.com/acryldata/datahub-actions/main/docker/config/executor.yaml"
+          PROFILE_NAME: quickstart-consumers
+        run: |
+          echo "Using compose profile: $PROFILE_NAME"
+          ./smoke-test/run-quickstart.sh
+
+      - name: Disable ES Disk Threshold
+        run: |
+          curl -XPUT "http://localhost:9200/_cluster/settings" \
+            -H 'Content-Type: application/json' -d'{
+              "persistent": {
+                "cluster": {
+                  "routing": {
+                    "allocation.disk.threshold_enabled": false
+                  }
+                }
+              }
+            }'
+
+      - name: Configure fast APT mirror
+        if: ${{ vars.CI_USE_FAST_API_MIRROR == 'true' }}
+        uses: ./.github/actions/configure-fast-apt-mirror
+      - name: Install Playwright dependencies
+        working-directory: e2e-test/ui/playwright
+        run: |
+          yarn install --frozen-lockfile
+          npx playwright install --with-deps chromium
+
+      # The env their test step set; the shard and blob-file values go with the shards.
+      - name: Set Playwright env
+        run: |
+          {
+            echo "BASE_URL=http://localhost:9002"
+            echo "PLAYWRIGHT_REUSE_SERVER=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Playwright tests on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: e2e-test/ui/playwright
+          # Their shards run --workers=2 against one stack (workers_per_shard on a first attempt).
+          playwright-args: --workers=2
+          turbo: ${{ inputs.turbo }}
+
+      - name: Upload Playwright report and results
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: playwright-results
+          path: |
+            ${{ runner.temp }}/boba-report
+            e2e-test/ui/playwright/test-results/
+          retention-days: 5
+
+      - name: Store logs on failure
+        if: failure()
+        run: |
+          docker ps -a
+          TEST_STRATEGY="-playwright"
+          source .github/scripts/docker_logs.sh
+
+      - name: Upload Docker logs on failure
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: failure()
+        with:
+          name: docker-logs-playwright
+          path: "docker_logs/*.log"
+          retention-days: 5
